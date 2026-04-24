@@ -34,6 +34,7 @@ interface LoadSessionData {
         path?: string
         secure?: boolean
         httpOnly?: boolean
+        expires?: number
         expirationDate?: number
         sameSite?: string
     }>
@@ -93,12 +94,130 @@ const domainConfigs: DomainConfig[] = [
         displayName: 'Shopee',
         url: 'https://shopee.co.id',
         cookieIdentifiers: ['SPC_EC', 'SPC_F', 'shopee_token', 'SPC_SI', 'SPC_U', 'csrftoken', 'REC_T_ID', 'SPC_R_T_ID', 'SPC_T_ID', 'language', 'SPC_SC_TK']
+    },
+    {
+        domain: 'stockbit.com',
+        displayName: 'Stockbit',
+        url: 'https://stockbit.com',
+        cookieIdentifiers: ['stockbit_session', '_stockbit_session', 'sessionid', 'access_token', 'refresh_token']
     }
 ]
 
 let currentDomainConfig = domainConfigs[0] // Default ke Facebook
 let win: BrowserWindow | null = null
 let sessionData: SessionData = {}
+
+function mapElectronSameSiteToPlaywright(raw: unknown): 'Lax' | 'Strict' | 'None' {
+    const value = String(raw || '').toLowerCase()
+    if (value === 'strict') {
+        return 'Strict'
+    }
+    if (value === 'lax') {
+        return 'Lax'
+    }
+    return 'None'
+}
+
+function mapSessionSameSiteToElectron(raw: unknown): 'lax' | 'strict' | 'no_restriction' {
+    const value = String(raw || '').toLowerCase()
+    if (value === 'strict') {
+        return 'strict'
+    }
+    if (value === 'lax') {
+        return 'lax'
+    }
+    return 'no_restriction'
+}
+
+function toCookieExpiry(rawCookie: Record<string, unknown>): number {
+    const source = rawCookie.expires ?? rawCookie.expirationDate
+    if (typeof source === 'number' && Number.isFinite(source)) {
+        return source
+    }
+    return -1
+}
+
+function isLinkedInBlockedUrl(rawUrl: string): boolean {
+    const lowered = (rawUrl || '').toLowerCase()
+    return ['/login', '/uas/login', '/authwall', '/checkpoint', '/challenge'].some(token =>
+        lowered.includes(token)
+    )
+}
+
+function hasValidLinkedInLiAtCookie(
+    cookies: Array<{ name: string; value: string; expirationDate?: number }>
+): boolean {
+    const nowSec = Date.now() / 1000
+    return cookies.some(cookie => {
+        if (cookie.name !== 'li_at') {
+            return false
+        }
+        const value = String(cookie.value || '')
+        if (value.length < 20) {
+            return false
+        }
+        if (typeof cookie.expirationDate === 'number' && cookie.expirationDate > 0 && cookie.expirationDate <= nowSec) {
+            return false
+        }
+        return true
+    })
+}
+
+async function validateLinkedInExportReadiness(targetWindow: BrowserWindow): Promise<{ ok: boolean; reason: string }> {
+    try {
+        await targetWindow.loadURL('https://www.linkedin.com/feed/', { userAgent })
+    } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error)
+        return { ok: false, reason: `gagal membuka feed LinkedIn: ${errorMessage}` }
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 1200))
+
+    const currentURL = targetWindow.webContents.getURL() || ''
+    if (isLinkedInBlockedUrl(currentURL)) {
+        return { ok: false, reason: `redirect ke halaman login/challenge (${currentURL})` }
+    }
+
+    const hasLoginForm = await targetWindow.webContents.executeJavaScript(`
+      (() => {
+        const isVisible = (el) => {
+          if (!el) return false;
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+
+        const selectors = [
+          "input[name='session_key']",
+          "input[name='session_password']",
+          "input#username",
+          "input#password",
+          "form[action*='/uas/login-submit']",
+          "form[action*='/login-submit']",
+          "button[aria-label*='Sign in']",
+          "button[data-litms-control-urn*='login-submit']"
+        ];
+
+        return selectors.some((selector) => {
+          const candidates = Array.from(document.querySelectorAll(selector));
+          return candidates.some((el) => isVisible(el));
+        });
+      })()
+    `) as boolean
+
+    if (hasLoginForm) {
+        return { ok: false, reason: 'form login masih terdeteksi di halaman LinkedIn' }
+    }
+
+    const cookies = await session.defaultSession.cookies.get({ url: 'https://www.linkedin.com' })
+    if (!hasValidLinkedInLiAtCookie(cookies)) {
+        return { ok: false, reason: 'cookie li_at tidak valid / tidak ditemukan' }
+    }
+
+    return { ok: true, reason: '' }
+}
+
 function createAppMenu() {
     const template: MenuItemConstructorOptions[] = [{
             label: 'File',
@@ -191,20 +310,34 @@ function createAppMenu() {
 						await clearSession()
 					}
 				},
-				{
+                {
                 label: 'Download Session',
                 click: async () => {
                     try {
-
-                        await collectSessionData()
-                        if (!sessionData.cookies || sessionData.cookies.length === 0) {
-                            console.log('❌ No session data to download')
-                            win?.webContents.executeJavaScript(`alert("❌ Session belum tersedia")`)
+                        if (!win) {
+                            console.error('❌ Window not available')
                             return
                         }
 
-                        if (!win) {
-                            console.error('❌ Window not available')
+                        if (currentDomainConfig.domain === 'linkedin.com') {
+                            const precheck = await validateLinkedInExportReadiness(win)
+                            if (!precheck.ok) {
+                                console.log(`❌ LinkedIn session belum siap diexport: ${precheck.reason}`)
+                                win.webContents.executeJavaScript(
+                                    `alert("❌ Session LinkedIn belum valid untuk export:\\n${precheck.reason.replace(/"/g, '\\"')}")`
+                                )
+                                return
+                            }
+                        }
+
+                        await collectSessionData()
+
+                        const hasCookies = Array.isArray(sessionData.cookies) && sessionData.cookies.length > 0
+                        const hasLocalStorage = Object.keys(sessionData.browserContext?.localStorage || {}).length > 0
+
+                        if (!hasCookies && !hasLocalStorage) {
+                            console.log('❌ No session data to download')
+                            win?.webContents.executeJavaScript(`alert("❌ Session belum tersedia")`)
                             return
                         }
 
@@ -223,16 +356,27 @@ function createAppMenu() {
                         })
 
                         if (!result.canceled && result.filePath) {
+                            const currentOrigin = sessionData.url
+                                ? new URL(sessionData.url).origin
+                                : new URL(currentDomainConfig.url).origin
+
                             const playwrightFormat = {
-                                cookies: sessionData.cookies.map(c => {
-                                    const cookie = c as Record<string, unknown>;
+                                cookies: (sessionData.cookies || []).map(c => {
+                                    const cookie = c as Record<string, unknown>
+                                    const expires = toCookieExpiry(cookie)
                                     return {
-                                        ...(c as unknown as Record<string, string>),
-                                        sameSite: cookie.sameSite === 'lax' ? 'Lax' : 'None',
+                                        name: String(cookie.name || ''),
+                                        value: String(cookie.value || ''),
+                                        domain: String(cookie.domain || ''),
+                                        path: String(cookie.path || '/'),
+                                        secure: Boolean(cookie.secure),
+                                        httpOnly: Boolean(cookie.httpOnly),
+                                        sameSite: mapElectronSameSiteToPlaywright(cookie.sameSite),
+                                        expires,
                                     }
-                                }),
+                                }).filter(cookie => Boolean(cookie.name) && Boolean(cookie.domain)),
                                 origins: [{
-                                    origin: new URL(sessionData.url).origin,
+                                    origin: currentOrigin,
                                     localStorage: Object.entries(sessionData.browserContext?.localStorage || {}).map(
                                         ([name, value]) => ({
                                             name,
@@ -402,8 +546,8 @@ async function loadSession() {
                         path: cookie.path || '/',
                         secure: cookie.secure || false,
                         httpOnly: cookie.httpOnly || false,
-                        expirationDate: cookie.expirationDate || undefined,
-                        sameSite: cookie.sameSite === 'Lax' ? 'lax' : cookie.sameSite === 'Strict' ? 'strict' : 'no_restriction'
+                        expirationDate: cookie.expirationDate || cookie.expires || undefined,
+                        sameSite: mapSessionSameSiteToElectron(cookie.sameSite)
                     })
                     cookiesLoaded++
                 } catch (cookieError) {
@@ -524,28 +668,6 @@ async function collectSessionData() {
             targetDomains.some(domain => c.domain.includes(domain))
         )
 
-        // Enhanced login detection for Shopee
-        let loginCookie
-        if (currentDomainConfig.domain === 'shopee.co.id') {
-            // For Shopee, check for any of the primary auth cookies
-            loginCookie = domainCookies.find(c => 
-                ['SPC_EC', 'SPC_U', 'shopee_token', 'SPC_SI'].includes(c.name)
-            )
-        } else {
-            // For other domains, use existing logic
-            loginCookie = domainCookies.find(c => 
-                currentDomainConfig.cookieIdentifiers.some(identifier => c.name === identifier)
-            )
-        }
-        
-        if (!loginCookie) {
-            console.log(`⚠️ Belum login (cookies "${currentDomainConfig.cookieIdentifiers.join(', ')}" tidak ditemukan)`)
-            win?.webContents.executeJavaScript(`alert("⚠️ Belum login ke ${currentDomainConfig.displayName}")`)
-            return
-        }
-
-        const cookieString = domainCookies.map(c => `${c.name}=${c.value}`).join('; ')
-
         const storageData = await win?.webContents.executeJavaScript(`
       (() => {
         const localStorage = {};
@@ -593,6 +715,50 @@ async function collectSessionData() {
         }
       })()
     `)
+
+        const typedStorageData = (storageData || {}) as {
+            localStorage?: Record<string, string | null>
+            sessionStorage?: Record<string, string | null>
+        }
+
+        const hasStorageAuthIndicator = [typedStorageData.localStorage, typedStorageData.sessionStorage]
+            .filter(Boolean)
+            .some(storage =>
+                Object.entries(storage || {}).some(([key, value]) => {
+                    const hasAuthKey = /(token|auth|session|user)/i.test(key)
+                    return hasAuthKey && Boolean(value)
+                })
+            )
+
+        // Enhanced login detection for Shopee
+        let loginCookie
+        if (currentDomainConfig.domain === 'shopee.co.id') {
+            // For Shopee, check for any of the primary auth cookies
+            loginCookie = domainCookies.find(c => 
+                ['SPC_EC', 'SPC_U', 'shopee_token', 'SPC_SI'].includes(c.name)
+            )
+        } else if (currentDomainConfig.domain === 'linkedin.com') {
+            loginCookie = domainCookies.find(c => c.name === 'li_at' && String(c.value || '').length > 20)
+        } else {
+            // For other domains, use existing logic
+            loginCookie = domainCookies.find(c => 
+                currentDomainConfig.cookieIdentifiers.some(identifier => c.name === identifier)
+            )
+        }
+
+        const allowStorageFallback = currentDomainConfig.domain !== 'linkedin.com'
+
+        if (!loginCookie && (!allowStorageFallback || !hasStorageAuthIndicator)) {
+            console.log(`⚠️ Belum login (cookies "${currentDomainConfig.cookieIdentifiers.join(', ')}" tidak ditemukan)`)
+            win?.webContents.executeJavaScript(`alert("⚠️ Belum login ke ${currentDomainConfig.displayName}")`)
+            return
+        }
+
+        if (!loginCookie && allowStorageFallback && hasStorageAuthIndicator) {
+            console.log('ℹ️ Login cookie tidak ditemukan, tetapi ada indikator auth di storage. Lanjut simpan session.')
+        }
+
+        const cookieString = domainCookies.map(c => `${c.name}=${c.value}`).join('; ')
 
         sessionData = {
             url: currentURL,

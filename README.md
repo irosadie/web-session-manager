@@ -4,7 +4,7 @@ An Electron application for managing web sessions across multiple platforms with
 
 ## 📋 Key Features
 
-- 🌐 **Multi-Platform Support** - Facebook, Instagram, Twitter/X, LinkedIn, TikTok, Shopee
+- 🌐 **Multi-Platform Support** - Facebook, Instagram, Twitter/X, LinkedIn, TikTok, Shopee, Stockbit
 - 🔄 **Domain Switching** - Easy switching between different platforms
 - 🔐 **Session Management** with Chrome user agent to avoid detection
 - 💾 **Export Session** - Save cookies and localStorage in JSON format
@@ -23,6 +23,7 @@ An Electron application for managing web sessions across multiple platforms with
 - **LinkedIn** - Professional networking
 - **TikTok** - Video content platform
 - **Shopee** - E-commerce and shopping platform
+- **Stockbit** - Stock market and investing platform
 
 Each platform has its own optimized cookie identifiers and session handling for reliable authentication.
 
@@ -71,6 +72,7 @@ bun run start
    - LinkedIn
    - TikTok
    - Shopee
+   - Stockbit
 3. Login using your account for the selected platform
 4. Wait until login is successful
 
@@ -122,7 +124,8 @@ Config Menu:
     ├── Twitter/X
     ├── LinkedIn
     ├── TikTok
-    └── Shopee
+    ├── Shopee
+    └── Stockbit
 
 Session Menu:
 ├── Load Session     - Import session from JSON file
